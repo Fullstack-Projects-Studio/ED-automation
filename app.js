@@ -8,8 +8,10 @@ const adminRoutes = require("./routes/adminRoutes.js");
 const hubspotListRoutes = require('./routes/hubspotRoute.js');
 const ClonerRoutes = require('./routes/cloner.js');
 const authRoutes = require('./routes/auth');
+const loginTrackingRoutes = require('./routes/loginTracking');
 
 const app = express();
+const { initializeAutocleanup } = require('./service/dataRetention');
 
 // Middleware
 app.use(express.json());
@@ -18,7 +20,7 @@ app.use(express.static("public"));
 app.use(methodOverride('_method'));
 
 app.use(session({
-    secret: process.env.SESSION_SECRET || 'secret123',
+    secret: process.env.SESSION_SECRET,
     resave: false,
     saveUninitialized: false
 }));
@@ -39,8 +41,7 @@ app.engine("hbs", engine({
             return activePage === currentPage ? "active" : "";
         },
         isType: function (isMain, currentType) {
-            isMain = currentType.toLowerCase().includes("main");
-            return isMain ? "mainStyle" : "subStyle";
+            return currentType.toLowerCase().includes("main") ? "mainStyle" : "subStyle";
         }
     },
 }));
@@ -55,6 +56,7 @@ app.use("/", authRoutes);         // 👈 Login & logout
 app.use("/", adminRoutes);        // 👈 Protected routes
 app.use('/api', hubspotListRoutes);
 app.use('/api', ClonerRoutes);
+app.use('/api/login-tracking', loginTrackingRoutes);  // 👈 Login tracking API
 
 // Test route (optional)
 app.get('/dashboard', (req, res) => {
@@ -66,4 +68,7 @@ app.get('/dashboard', (req, res) => {
 const PORT = process.env.PORT || 8000;
 app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}/`);
+
+    // 🗑️ Initialize automatic data retention cleanup (runs daily at 2 AM)
+    initializeAutocleanup();
 });

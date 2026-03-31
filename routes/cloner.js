@@ -6,270 +6,90 @@ require("dotenv").config();
 
 const HUBSPOT_ACCESS_TOKEN = process.env.HUBSPOT_ACCESS_TOKEN;
 const BASE_URL = process.env.BASE_URL;
+const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_PORTAL_ID || "5686032";
+
+// Timezone offset for email scheduling (in minutes ahead of UTC)
+// IST = 330 (UTC+5:30), EST = -300 (UTC-5), UTC = 0
+// Set SCHEDULE_TZ_OFFSET in .env to override (defaults to server's local timezone)
+const SCHEDULE_TZ_OFFSET = parseInt(process.env.SCHEDULE_TZ_OFFSET || String(-(new Date().getTimezoneOffset())));
+console.log(`📍 Scheduling timezone offset: UTC${SCHEDULE_TZ_OFFSET >= 0 ? '+' : ''}${Math.floor(SCHEDULE_TZ_OFFSET/60)}:${String(Math.abs(SCHEDULE_TZ_OFFSET%60)).padStart(2,'0')}`);
 
 // Import your ClonedEmail model
 const ClonedEmail = require("../models/clonedEmail");
 
+// Authentication middleware
+function ensureAuthenticated(req, res, next) {
+  if (!req.session.user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  next();
+}
+
 const processedEmailsCache = new Set();
 
-async function checkEmailExists(emailName) {
+// Batch check multiple emails at once for better performance
+async function batchCheckEmailsExist(emailNames) {
+  if (emailNames.length === 0) return {};
+
   try {
-    console.log(`Checking if email exists: "${emailName}"`);
+    console.log(`Batch checking ${emailNames.length} emails for existence`);
 
-    const response = await axios.get(`${BASE_URL}`, {
-      params: {
-        name: emailName,
-        limit: 1,
-      },
-      headers: {
-        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-    });
+    // Create a map to store results
+    const existsMap = {};
 
-    console.log(`API Response for "${emailName}":`, {
-      total: response.data.total,
-      count: response.data.results?.length || 0,
-      status: response.status
-    });
+    // Initialize all as not existing
+    emailNames.forEach(name => existsMap[name] = false);
 
-    // Check both total count and results array
-    const exists = response.data.total > 0 || (response.data.results && response.data.results.length > 0);
-    console.log(`Email "${emailName}" exists: ${exists}`);
+    // Check each email individually but with reduced delays (still more efficient than original)
+    // HubSpot's search API is complex for exact name matching, so individual checks are more reliable
+    for (let i = 0; i < emailNames.length; i += 5) {
+      const batch = emailNames.slice(i, i + 5);
 
-    return exists;
+      const batchPromises = batch.map(async (emailName) => {
+        try {
+          const response = await axios.get(`${BASE_URL}`, {
+            params: {
+              name: emailName,
+              limit: 1,
+            },
+            headers: {
+              Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+              "Content-Type": "application/json",
+            },
+          });
+
+          const exists = response.data.total > 0 || (response.data.results && response.data.results.length > 0);
+          return { emailName, exists };
+        } catch (error) {
+          console.error(`Error checking ${emailName}:`, error.message);
+          return { emailName, exists: false };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+      batchResults.forEach(result => {
+        existsMap[result.emailName] = result.exists;
+      });
+
+      // Small delay between batches
+      if (i + 5 < emailNames.length) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    }
+
+    const existingCount = Object.values(existsMap).filter(exists => exists).length;
+    console.log(`Batch check completed. Found ${existingCount} existing emails out of ${emailNames.length}`);
+    return existsMap;
   } catch (error) {
-    console.error(
-      `Error checking email existence for "${emailName}":`,
-      error.response?.data || error.message
-    );
-    // Return false on error to allow cloning attempt
-    return false;
+    console.error('Error in batch email check:', error.response?.data || error.message);
+    // Return empty map on error to allow cloning attempts
+    const existsMap = {};
+    emailNames.forEach(name => existsMap[name] = false);
+    return existsMap;
   }
 }
 
-async function cloneAndScheduleEmail(
-  originalEmailId,
-  dayOffset,
-  hour,
-  minute,
-  strategy = "smart"
-) {
-  try {
-    // First, get the original email with ALL properties including custom ones
-    const response = await axios.get(`${BASE_URL}/${originalEmailId}`, {
-      headers: {
-        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      // IMPORTANT: Use the properties parameter to get custom properties
-      params: {
-        properties: "name,emailCategory,mdlzBrand" // Add all custom properties here
-      }
-    });
-
-    const originalEmail = response.data;
-    const originalEmailName = originalEmail.name;
-
-    // Extract custom HubSpot properties - try different possible locations
-    let emailCategory = null;
-    let mdlzBrand = null;
-
-    // Method 1: Check if properties are in the root object
-    if (originalEmail.emailCategory !== undefined) {
-      emailCategory = originalEmail.emailCategory;
-    }
-    if (originalEmail.mdlzBrand !== undefined) {
-      mdlzBrand = originalEmail.mdlzBrand;
-    }
-
-    // Method 2: Check if properties are in a properties object (common HubSpot pattern)
-    if (originalEmail.properties && originalEmail.properties.emailCategory) {
-      emailCategory = originalEmail.properties.emailCategory;
-    }
-    if (originalEmail.properties && originalEmail.properties.mdlzBrand) {
-      mdlzBrand = originalEmail.properties.mdlzBrand;
-    }
-
-    // Method 3: Check for different property name formats
-    if (originalEmail.properties && originalEmail.properties["Email Category"]) {
-      emailCategory = originalEmail.properties["Email Category"];
-    }
-    if (originalEmail.properties && originalEmail.properties["MDLZ Brand"]) {
-      mdlzBrand = originalEmail.properties["MDLZ Brand"];
-    }
-
-    const datePattern = /\d{2} \w{3} \d{4}/;
-    const dateMatch = originalEmailName.match(datePattern);
-
-    if (!dateMatch) {
-      return {
-        success: false,
-        skipped: true,
-        reason: "No date in original email name",
-      };
-    }
-
-    let clonedDate = new Date(dateMatch[0]);
-    clonedDate.setDate(clonedDate.getDate() + dayOffset);
-    clonedDate.setHours(hour, minute, 0, 0);
-
-    const updatedDate = clonedDate
-      .toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      })
-      .replace(",", "")
-      .replace("Sept", "Sep");
-
-    const newEmailName = originalEmailName.replace(dateMatch[0], updatedDate);
-
-    console.log(`Processing email: ${originalEmailId} -> "${newEmailName}"`);
-
-    if (processedEmailsCache.has(newEmailName)) {
-      console.log(`Skipped: "${newEmailName}" already in current batch cache`);
-      return { success: false, skipped: true, reason: "Duplicate in current batch" };
-    }
-
-    // Check MongoDB for duplicates first (faster than API call)
-    try {
-      const existingInDB = await ClonedEmail.findOne({
-        clonedEmailName: newEmailName
-      });
-
-      if (existingInDB) {
-        console.log(`Skipped: "${newEmailName}" already exists in database`);
-        return { success: false, skipped: true, reason: "Duplicate in database" };
-      }
-    } catch (dbError) {
-      console.error(`Error checking MongoDB: ${dbError.message}`);
-      // Continue with cloning despite database check error
-    }
-
-    // Check HubSpot for duplicates
-    const emailExists = await checkEmailExists(newEmailName);
-    if (emailExists) {
-      console.log(`Skipped: "${newEmailName}" already exists in HubSpot`);
-      return { success: false, skipped: true, reason: "Duplicate in HubSpot" };
-    }
-
-    processedEmailsCache.add(newEmailName);
-
-    // Clone the email
-    const cloneResponse = await axios.post(
-      `${BASE_URL}/${originalEmailId}/clone`,
-      {},
-      {
-        headers: {
-          Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-      }
-    );
-
-    const clonedEmail = cloneResponse.data;
-    const publishDateTimestamp = clonedDate.getTime();
-
-    // Build the update payload
-    const updateEmailData = {
-      name: newEmailName,
-      mailingIlsListsExcluded: [10469],
-      mailingIlsListsIncluded: [39067],
-      mailingListsExcluded: [6591],
-      mailingListsIncluded: [31189],
-      publishImmediately: false,
-      publishDate: publishDateTimestamp,
-      isGraymailSuppressionEnabled: false,
-    };
-
-    // Add custom properties to the update payload
-    // Use the exact internal property names that HubSpot expects
-    if (emailCategory !== null && emailCategory !== undefined) {
-      updateEmailData.emailCategory = emailCategory;
-    }
-    if (mdlzBrand !== null && mdlzBrand !== undefined) {
-      updateEmailData.mdlzBrand = mdlzBrand;
-    }
-
-    // Update the cloned email with custom properties
-    await axios.put(`${BASE_URL}/${clonedEmail.id}`, updateEmailData, {
-      headers: {
-        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-    });
-
-    // Save to MongoDB with enhanced error handling
-    try {
-      const clonedEmailRecord = new ClonedEmail({
-        originalEmailId: originalEmailId,
-        clonedEmailId: clonedEmail.id,
-        clonedEmailName: newEmailName,
-        scheduledTime: clonedDate,
-        cloningStrategy: strategy,
-        // Don't save custom properties in MongoDB (as requested)
-      });
-      await clonedEmailRecord.save();
-    } catch (saveError) {
-      console.error(`Error saving to MongoDB: ${saveError.message}`);
-      // Continue despite save error - the email was still cloned in HubSpot
-    }
-
-    console.log(`✅ Successfully cloned: "${newEmailName}" (ID: ${clonedEmail.id})`);
-
-    return {
-      success: true,
-      emailId: clonedEmail.id,
-      emailName: newEmailName,
-      scheduledTime: clonedDate.toISOString(),
-    };
-  } catch (error) {
-    console.error(
-      `Error cloning email ${originalEmailId}:`,
-      error.response?.data || error.message
-    );
-    return {
-      success: false,
-      error: error.message,
-      details: error.response?.data,
-    };
-  }
-}
-
-
-
-// Add a debug endpoint to check email properties
-router.get("/debug-email/:emailId", async (req, res) => {
-  try {
-    const emailId = req.params.emailId;
-    const response = await axios.get(`${BASE_URL}/${emailId}`, {
-      headers: {
-        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      params: {
-        properties: "name,emailCategory,mdlzBrand"
-      }
-    });
-
-    res.json({
-      success: true,
-      data: response.data,
-      properties: response.data.properties
-    });
-  } catch (error) {
-    console.error("Debug error:", error.response?.data || error.message);
-    res.status(500).json({
-      success: false,
-      message: "Failed to debug email.",
-      error: error.message,
-      details: error.response?.data,
-    });
-  }
-});
-
-async function EmailCloner(emailIds, cloningCount, strategy = "smart") {
+async function EmailCloner(emailIds, cloningCount, strategy = "smart", customOptions = {}) {
   try {
     let stats = {
       totalAttempted: 0,
@@ -279,56 +99,203 @@ async function EmailCloner(emailIds, cloningCount, strategy = "smart") {
       clonedEmails: [],
     };
 
+    console.log('🚀 Starting optimized batch processing...');
+
+    // First, get all email names in batch
+    console.log('📥 Fetching email information...');
+    const emailInfoMap = new Map();
+
+    for (const emailId of emailIds) {
+      try {
+        const response = await axios.get(`${BASE_URL}/${emailId}`, {
+          headers: {
+            Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          params: {
+            properties: "name"
+          }
+        });
+        emailInfoMap.set(emailId, response.data.name);
+      } catch (error) {
+        console.error(`Error getting email info for ${emailId}:`, error.message);
+        stats.errors++;
+      }
+    }
+
+    // Generate all email names and schedules
+    const emailNamesToCheck = [];
+    const emailScheduleMap = new Map();
+
     for (let day = 1; day <= cloningCount; day++) {
-      let minuteCounter = 0;
-      let morningSlotsUsed = 0;
+      let morningMinuteCounter = 0;
+      let afternoonMinuteCounter = 0;
+      let customTimeCounter = 0;
+      let emailIndex = 0;
       const MAX_MORNING_SLOTS = 12;
 
       for (let i = 0; i < emailIds.length; i++) {
         const emailId = emailIds[i];
+        const originalEmailName = emailInfoMap.get(emailId);
+
+        if (!originalEmailName) {
+          stats.errors++;
+          continue;
+        }
+
         let hour, minute;
 
+        // Calculate timing (same logic as before)
         switch (strategy) {
           case "morning":
             hour = 11;
-            minute = minuteCounter;
-            minuteCounter += 5;
+            minute = morningMinuteCounter;
+            morningMinuteCounter += 5;
+            if (minute >= 60) {
+              hour += Math.floor(minute / 60);
+              minute = minute % 60;
+            }
             break;
 
           case "afternoon":
             hour = 16;
-            minute = minuteCounter;
-            minuteCounter += 5;
+            minute = afternoonMinuteCounter;
+            afternoonMinuteCounter += 5;
+            if (minute >= 60) {
+              hour += Math.floor(minute / 60);
+              minute = minute % 60;
+            }
             break;
 
           case "custom":
-            hour = 11;
-            minute = minuteCounter;
-            minuteCounter += 5;
+            const startHour = customOptions.customStartHour || 11;
+            const startMinute = customOptions.customStartMinute || 0;
+            const interval = customOptions.customInterval || 5;
+
+            const startTotalMinutes = startHour * 60 + startMinute;
+            const scheduledTotalMinutes = startTotalMinutes + (customTimeCounter * interval);
+
+            hour = Math.floor(scheduledTotalMinutes / 60);
+            minute = scheduledTotalMinutes % 60;
+
+            // Cap at end of day to prevent date rollover
+            if (hour >= 24) {
+              hour = 23;
+              minute = 55;
+            }
+
+            customTimeCounter++;
             break;
 
+          case "smart":
           default:
-            if (morningSlotsUsed < MAX_MORNING_SLOTS) {
+            if (emailIndex < MAX_MORNING_SLOTS) {
               hour = 11;
-              minute = minuteCounter;
-              minuteCounter += 5;
-              morningSlotsUsed++;
+              minute = morningMinuteCounter;
+              morningMinuteCounter += 5;
             } else {
               hour = 16;
-              minute = minuteCounter - MAX_MORNING_SLOTS * 5;
+              minute = afternoonMinuteCounter;
+              afternoonMinuteCounter += 5;
             }
+
+            if (minute >= 60) {
+              hour += Math.floor(minute / 60);
+              minute = minute % 60;
+            }
+            emailIndex++;
+            break;
+        }
+
+        // Generate the expected email name
+        const datePattern = /\d{2} \w{3} \d{4}/;
+        const dateMatch = originalEmailName.match(datePattern);
+
+        if (dateMatch) {
+          // Manually parse date to avoid timezone issues with new Date(string)
+          const monthMap = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+          const dateParts = dateMatch[0].split(' ');
+          const parsedDay = parseInt(dateParts[0], 10);
+          const parsedMonth = monthMap[dateParts[1]];
+          const parsedYear = parseInt(dateParts[2], 10);
+
+          // Create email name date (just for calendar rollover, timezone doesn't matter)
+          const nameDate = new Date(parsedYear, parsedMonth, parsedDay + day);
+          const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+          const updatedDate = `${nameDate.getDate().toString().padStart(2, '0')} ${monthNames[nameDate.getMonth()]} ${nameDate.getFullYear()}`;
+
+          // Create scheduled time in UTC, adjusted for target timezone
+          // hour:minute is the desired time in SCHEDULE_TZ timezone
+          // Subtract offset to convert to UTC (e.g., 11:00 IST - 5:30 = 05:30 UTC)
+          let clonedDate = new Date(Date.UTC(parsedYear, parsedMonth, parsedDay + day, hour, minute, 0, 0) - (SCHEDULE_TZ_OFFSET * 60 * 1000));
+
+          const newEmailName = originalEmailName.replace(dateMatch[0], updatedDate);
+
+          emailNamesToCheck.push(newEmailName);
+          emailScheduleMap.set(newEmailName, {
+            originalEmailId: emailId,
+            day,
+            hour,
+            minute,
+            scheduledTime: clonedDate,
+            originalEmailName
+          });
+        } else {
+          stats.errors++;
+          console.log(`⚠️ No date pattern found in: ${originalEmailName}`);
         }
 
         stats.totalAttempted++;
+      }
+    }
 
-        const result = await cloneAndScheduleEmail(
-          emailId,
-          day,
-          hour,
-          minute,
+    // Batch check for duplicates in MongoDB
+    console.log('📊 Batch checking database duplicates...');
+    const dbDuplicates = await ClonedEmail.find({
+      clonedEmailName: { $in: emailNamesToCheck }
+    }).select('clonedEmailName');
+
+    const dbDuplicateNames = new Set(dbDuplicates.map(doc => doc.clonedEmailName));
+
+    // Batch check for duplicates in HubSpot
+    console.log('🔍 Batch checking HubSpot duplicates...');
+    const hubspotDuplicates = await batchCheckEmailsExist(emailNamesToCheck);
+
+    // Filter out duplicates before processing
+    const emailsToProcess = emailNamesToCheck.filter(name => {
+      if (processedEmailsCache.has(name) || dbDuplicateNames.has(name) || hubspotDuplicates[name]) {
+        stats.duplicatesSkipped++;
+        console.log(`⚠️ Skipping duplicate: ${name}`);
+        return false;
+      }
+      processedEmailsCache.add(name);
+      return true;
+    });
+
+    console.log(`✅ Processing ${emailsToProcess.length} emails (${stats.duplicatesSkipped} duplicates skipped)`);
+
+    // Process remaining emails in parallel batches
+    const BATCH_SIZE = 3; // Process 3 emails simultaneously
+    for (let i = 0; i < emailsToProcess.length; i += BATCH_SIZE) {
+      const batch = emailsToProcess.slice(i, i + BATCH_SIZE);
+
+      const batchPromises = batch.map(async (emailName) => {
+        const schedule = emailScheduleMap.get(emailName);
+        const result = await cloneAndScheduleEmailOptimized(
+          schedule.originalEmailId,
+          schedule.day,
+          schedule.hour,
+          schedule.minute,
+          emailName,
+          schedule.scheduledTime,
           strategy
         );
+        return result;
+      });
 
+      const batchResults = await Promise.all(batchPromises);
+
+      batchResults.forEach(result => {
         if (result.success) {
           stats.successfullyCloned++;
           stats.clonedEmails.push({
@@ -336,13 +303,14 @@ async function EmailCloner(emailIds, cloningCount, strategy = "smart") {
             name: result.emailName,
             time: result.scheduledTime,
           });
-        } else if (result.skipped) {
-          stats.duplicatesSkipped++;
         } else {
           stats.errors++;
         }
+      });
 
-        await new Promise((resolve) => setTimeout(resolve, 1000)); // Rate limiting
+      // Small delay between batches
+      if (i + BATCH_SIZE < emailsToProcess.length) {
+        await new Promise(resolve => setTimeout(resolve, 300));
       }
     }
 
@@ -360,8 +328,205 @@ async function EmailCloner(emailIds, cloningCount, strategy = "smart") {
   }
 }
 
-router.post("/clone-emails", async (req, res) => {
-  const { emailIds, cloningCount, strategy = "smart" } = req.body;
+// Optimized version without redundant duplicate checking
+async function cloneAndScheduleEmailOptimized(
+  originalEmailId,
+  dayOffset,
+  hour,
+  minute,
+  newEmailName,
+  scheduledTime,
+  strategy = "smart"
+) {
+  let clonedEmail = null;
+  let cloneAttempted = false;
+
+  try {
+    console.log(`🔄 Cloning: ${originalEmailId} -> "${newEmailName}"`);
+    console.log(`⏰ Scheduled for: ${scheduledTime.toISOString()} (${hour}:${minute < 10 ? '0' + minute : minute})`);
+
+    // Get original email with custom properties and lists
+    const response = await axios.get(`${BASE_URL}/${originalEmailId}`, {
+      headers: {
+        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      params: {
+        properties: "name,emailCategory,mdlzBrand"
+      }
+    });
+
+    const originalEmail = response.data;
+
+    // Extract custom properties
+    let emailCategory = originalEmail.emailCategory || originalEmail.properties?.emailCategory || originalEmail.properties?.["Email Category"];
+    let mdlzBrand = originalEmail.mdlzBrand || originalEmail.properties?.mdlzBrand || originalEmail.properties?.["MDLZ Brand"];
+
+    // Get the recipient configuration from the original email to copy it
+    // Check which format the email uses
+    const originalTo = originalEmail.to;
+    const originalMailingListsIncluded = originalEmail.mailingListsIncluded;
+
+    console.log(`📋 Original email recipient format:`);
+    if (originalTo) {
+      console.log(`   - Uses 'to' object format`);
+      console.log(`   - ILS lists include: ${JSON.stringify(originalTo.contactIlsLists?.include || [])}`);
+      console.log(`   - Contact lists include: ${JSON.stringify(originalTo.contactLists?.include || [])}`);
+    }
+    if (originalMailingListsIncluded) {
+      console.log(`   - Uses 'mailingListsIncluded' format: ${JSON.stringify(originalMailingListsIncluded)}`);
+    }
+
+    // Clone the email using correct v3 API endpoint
+    // Ensure ID is a string as required by HubSpot API
+    console.log(`📤 Cloning API Request: POST ${BASE_URL}/clone`);
+    console.log(`📤 Request Body:`, JSON.stringify({ id: String(originalEmailId), cloneName: newEmailName, language: "en" }));
+
+    cloneAttempted = true;
+
+    try {
+      const cloneResponse = await axios({
+        method: 'POST',
+        url: `${BASE_URL}/clone`,
+        data: {
+          id: String(originalEmailId),
+          cloneName: newEmailName,
+          language: "en"
+        },
+        headers: {
+          'Authorization': `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+          'Content-Type': 'application/json'
+        }
+      });
+
+      clonedEmail = cloneResponse.data;
+    } catch (cloneError) {
+      // Even if clone returns an error, check if the email was actually created
+      // Some HubSpot API responses return error codes even when successful
+      console.log(`⚠️ Clone request returned status ${cloneError.response?.status} - verifying...`);
+
+      // Wait a bit for HubSpot to process
+      await new Promise(resolve => setTimeout(resolve, 1000));
+
+      // Check if the email exists in HubSpot
+      try {
+        const verifyResponse = await axios.get(`${BASE_URL}`, {
+          params: {
+            name: newEmailName,
+            limit: 1,
+          },
+          headers: {
+            Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+        });
+
+        if (verifyResponse.data.results && verifyResponse.data.results.length > 0) {
+          clonedEmail = verifyResponse.data.results[0];
+          console.log(`✅ Email cloned successfully! Found ID: ${clonedEmail.id}`);
+          // Clear the error - email was actually created successfully
+        } else {
+          // Email was not cloned, throw the original error
+          console.error(`❌ Clone failed - email not found in HubSpot`);
+          throw cloneError;
+        }
+      } catch (verifyError) {
+        // Verification failed, throw original clone error
+        console.error(`❌ Verification failed: ${verifyError.message}`);
+        throw cloneError;
+      }
+    }
+
+    // Update the cloned email with recipient lists and scheduled time
+    try {
+      // HARDCODED LISTS - ONLY these two lists will be used (clearing all original lists)
+      const SEED_LIST_ID = 39067;  // Seed list - add to "Send to" (ILS ID)
+      const EXCLUSION_LIST_ID = 10469;  // Unsubscribed/bounced/opt-outs - add to "Don't send to" (ILS ID)
+
+      // Step 1: Update DRAFT with recipient lists and custom properties
+      const draftPayload = {
+        to: {
+          contactIlsLists: {
+            include: [SEED_LIST_ID],
+            exclude: [EXCLUSION_LIST_ID]
+          }
+        }
+      };
+
+      // Add custom properties
+      if (emailCategory !== null && emailCategory !== undefined) {
+        draftPayload.emailCategory = emailCategory;
+      }
+      if (mdlzBrand !== null && mdlzBrand !== undefined) {
+        draftPayload.mdlzBrand = mdlzBrand;
+      }
+
+      console.log(`📋 Setting lists (V3 format) - Include: [${SEED_LIST_ID}], Exclude: [${EXCLUSION_LIST_ID}]`);
+      const draftResponse = await axios.patch(`${BASE_URL}/${clonedEmail.id}/draft`, draftPayload, {
+        headers: {
+          Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+      });
+      console.log(`📝 Draft updated with recipient lists. Response status: ${draftResponse.status}`);
+
+      // Step 2: Set publishDate with sendOnPublish:false
+      // HubSpot API limitation: sendOnPublish:true ALWAYS clears publishDate
+      // So we store the date with sendOnPublish:false (confirmed working)
+      const publishDateISO = scheduledTime.toISOString();
+      console.log(`📅 Step 2: Setting publishDate=${publishDateISO} (sendOnPublish=false)...`);
+      const scheduleResponse = await axios.patch(`${BASE_URL}/${clonedEmail.id}`, {
+        sendOnPublish: false,
+        publishDate: publishDateISO
+      }, {
+        headers: {
+          Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+      });
+      console.log(`✅ HubSpot publishDate set: ${scheduleResponse.data?.publishDate}`);
+    } catch (updateError) {
+      console.error(`⚠️ Update error (email still cloned): ${updateError.response?.status} - ${updateError.message}`);
+      if (updateError.response?.data) {
+        console.error(`   Error details:`, JSON.stringify(updateError.response.data));
+      }
+      // Continue despite update error - the email was still cloned
+    }
+
+    // Save to MongoDB
+    try {
+      const clonedEmailRecord = new ClonedEmail({
+        originalEmailId: originalEmailId,
+        clonedEmailId: clonedEmail.id,
+        clonedEmailName: newEmailName,
+        scheduledTime: scheduledTime,
+        cloningStrategy: strategy,
+      });
+      await clonedEmailRecord.save();
+    } catch (saveError) {
+      console.error(`⚠️ MongoDB save error: ${saveError.message}`);
+    }
+
+    console.log(`✅ Successfully cloned: "${newEmailName}" (ID: ${clonedEmail.id}) [DRAFT]`);
+
+    return {
+      success: true,
+      emailId: clonedEmail.id,
+      emailName: newEmailName,
+      scheduledTime: scheduledTime.toISOString(),
+    };
+  } catch (error) {
+    console.error(`❌ Error cloning email ${originalEmailId}:`, error.response?.status || error.message);
+    return {
+      success: false,
+      error: error.message,
+      details: error.response?.data,
+    };
+  }
+}
+
+router.post("/clone-emails", ensureAuthenticated, async (req, res) => {
+  const { emailIds, cloningCount, strategy = "smart", customStartHour, customStartMinute, customInterval } = req.body;
 
   // input validation
   if (!emailIds || !Array.isArray(emailIds) || emailIds.length === 0) {
@@ -378,13 +543,46 @@ router.post("/clone-emails", async (req, res) => {
     });
   }
 
+  // Custom time validation
+  if (strategy === "custom") {
+    if (customStartHour !== undefined && (isNaN(customStartHour) || customStartHour < 0 || customStartHour > 23)) {
+      return res.status(400).json({
+        success: false,
+        message: "Custom start hour must be between 0 and 23",
+      });
+    }
+
+    if (customStartMinute !== undefined && (isNaN(customStartMinute) || customStartMinute < 0 || customStartMinute > 59)) {
+      return res.status(400).json({
+        success: false,
+        message: "Custom start minute must be between 0 and 59",
+      });
+    }
+
+    if (customInterval !== undefined && (isNaN(customInterval) || customInterval < 1 || customInterval > 60)) {
+      return res.status(400).json({
+        success: false,
+        message: "Custom interval must be between 1 and 60 minutes",
+      });
+    }
+  }
+
   try {
     processedEmailsCache.clear();
+
+    // Build custom options object
+    const customOptions = {};
+    if (strategy === "custom") {
+      customOptions.customStartHour = customStartHour;
+      customOptions.customStartMinute = customStartMinute;
+      customOptions.customInterval = customInterval;
+    }
 
     const result = await EmailCloner(
       emailIds,
       parseInt(cloningCount, 10),
-      strategy
+      strategy,
+      customOptions
     );
 
     if (result.success) {
@@ -412,16 +610,27 @@ router.post("/clone-emails", async (req, res) => {
 
 // Add a new route to get all cloned emails from the database
 // GET /api/cloned-emails?date=YYYY-MM-DD (optional date filter)
-router.get("/cloned-emails", async (req, res) => {
+router.get("/cloned-emails", ensureAuthenticated, async (req, res) => {
   try {
     let query = {};
+
+    // Calculate date 31 days ago for retention policy
+    const retentionDate = new Date();
+    retentionDate.setDate(retentionDate.getDate() - 31);
+
     if (req.query.date) {
       // Parse date and filter for that day (00:00:00 to 23:59:59)
       const start = new Date(req.query.date);
       const end = new Date(start);
       end.setDate(start.getDate() + 1);
+      // Also apply 31-day retention filter
       query.scheduledTime = { $gte: start, $lt: end };
+      query.createdAt = { $gte: retentionDate };
+    } else {
+      // Only show last 31 days of emails
+      query.createdAt = { $gte: retentionDate };
     }
+
     const clonedEmails = await ClonedEmail.find(query).sort({ createdAt: -1 });
     res.json({
       success: true,
@@ -438,7 +647,7 @@ router.get("/cloned-emails", async (req, res) => {
 });
 
 // Add a route to delete cloned emails from database and HubSpot
-router.delete("/cloned-emails/:id", async (req, res) => {
+router.delete("/cloned-emails/:id", ensureAuthenticated, async (req, res) => {
   try {
     const clonedEmail = await ClonedEmail.findById(req.params.id);
     if (!clonedEmail) {
@@ -500,20 +709,40 @@ router.delete("/cloned-emails/:id", async (req, res) => {
   }
 });
 
-// Publish email endpoint - matches the working implementation
-router.post("/publish-email", async (req, res) => {
+// Publish email endpoint - V3 API
+router.post("/publish-email", ensureAuthenticated, async (req, res) => {
   const { emailId, scheduleTime } = req.body;
 
   try {
-    // Prepare request body for HubSpot API
-    const requestBody = scheduleTime
-      ? { sendAt: new Date(scheduleTime).getTime() }
-      : {};
+    // Look up the cloned email in our database
+    const clonedEmail = await ClonedEmail.findOne({ clonedEmailId: emailId });
 
-    // Call HubSpot API to publish the email
+    // If scheduleTime provided, update draft with publishDate before publishing
+    if (scheduleTime) {
+      try {
+        await axios.patch(
+          `https://api.hubapi.com/marketing/v3/emails/${emailId}/draft`,
+          {
+            publishDate: new Date(scheduleTime).toISOString(),
+            sendOnPublish: true
+          },
+          {
+            headers: {
+              Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+              'Content-Type': 'application/json'
+            }
+          }
+        );
+        console.log(`📅 Email ${emailId} scheduled for: ${new Date(scheduleTime).toISOString()}`);
+      } catch (scheduleError) {
+        console.error(`⚠️ Failed to set schedule time: ${scheduleError.message}`);
+      }
+    }
+
+    // Call HubSpot V3 publish endpoint with NO body
     const response = await axios.post(
       `https://api.hubapi.com/marketing/v3/emails/${emailId}/publish`,
-      requestBody,
+      {},
       {
         headers: {
           Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
@@ -522,9 +751,8 @@ router.post("/publish-email", async (req, res) => {
       }
     );
 
-    // Update database if email exists
+    // Update database status to published
     try {
-      const clonedEmail = await ClonedEmail.findOne({ clonedEmailId: emailId });
       if (clonedEmail) {
         clonedEmail.status = 'published';
         clonedEmail.publishedAt = new Date();
@@ -558,7 +786,7 @@ router.post("/publish-email", async (req, res) => {
   }
 });
 
-router.get("/cloner", async (req, res) => {
+router.get("/cloner", ensureAuthenticated, async (req, res) => {
   try {
     res.status(200).render("cloner", {
       pageTitle: "Email cloning",

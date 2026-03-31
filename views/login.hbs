@@ -6,6 +6,24 @@
   <title>Login | Your App Name</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
   <style>
+    /* Remove all focus effects globally */
+    * {
+      outline: none !important;
+    }
+
+    *:focus {
+      outline: none !important;
+      box-shadow: none !important;
+    }
+
+    input:focus,
+    select:focus,
+    button:focus,
+    textarea:focus {
+      outline: none !important;
+      box-shadow: none !important;
+    }
+
     /* Login Page Specific Styles */
 
     main{
@@ -34,6 +52,7 @@
       animation: fadeIn 0.5s ease-out forwards;
       opacity: 0;
       transform: scale(0.95);
+      padding: 30px;
     }
 
     @keyframes fadeIn {
@@ -43,37 +62,9 @@
       }
     }
 
-    .container-login .forms {
-      display: flex;
-      align-items: center;
-      height: 440px;
-      width: 200%;
-      transition: height 0.2s ease;
-    }
-
     .container-login .form {
-      width: 50%;
-      padding: 30px;
+      width: 100%;
       background-color: #fff;
-      transition: margin-left 0.18s ease, opacity 0.15s ease;
-    }
-
-    .container-login.active .login {
-      margin-left: -50%;
-      opacity: 0;
-    }
-
-    .container-login .signup {
-      opacity: 0;
-    }
-
-    .container-login.active .signup {
-      opacity: 1;
-      transition-delay: 0.18s;
-    }
-
-    .container-login.active .forms {
-      height: 600px;
     }
 
     .form .title {
@@ -114,7 +105,12 @@
       transition: all 0.2s ease;
     }
 
-    .input-field input:is(:focus, :valid) {
+    .input-field input:is(:valid) {
+      border-bottom-color: #764ba2;
+    }
+
+    .input-field input:focus {
+      outline: none !important;
       border-bottom-color: #764ba2;
     }
 
@@ -137,7 +133,11 @@
       padding: 10px;
     }
 
-    .input-field input:is(:focus, :valid) ~ i {
+    .input-field input:is(:valid) ~ i {
+      color: #764ba2;
+    }
+
+    .input-field input:focus ~ i {
       color: #764ba2;
     }
 
@@ -213,40 +213,230 @@
       }
     }
 
+    /* Error shake animation */
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-5px); }
+      75% { transform: translateX(5px); }
+    }
+
     /* Responsive adjustments */
-    @media (max-width: 500px) {
+    @media (max-width: 768px) {
+      .login-page {
+        padding: 15px;
+        min-height: 100vh;
+      }
+
       .container-login {
+        max-width: 100%;
         margin: 0;
+        padding: 25px;
+        border-radius: 8px;
       }
-      
-      .container-login .forms {
-        height: 400px;
-      }
-      
-      .container-login.active .forms {
-        height: 500px;
-      }
-      
-      .container-login .form {
-        padding: 20px;
-      }
-      
+
       .form .title {
         font-size: 24px;
+        margin-bottom: 25px;
+      }
+
+      .input-field {
+        margin-top: 25px;
+      }
+
+      .input-field input {
+        padding: 0 30px;
+        font-size: 15px;
+      }
+
+      .input-field i {
+        font-size: 20px;
+      }
+
+      .button input {
+        padding: 14px 0;
+        font-size: 16px;
+      }
+
+      .login-signup {
+        margin-top: 25px;
+        font-size: 15px;
+      }
+
+      .form .text {
+        font-size: 15px;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .login-page {
+        padding: 10px;
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      }
+
+      .container-login {
+        padding: 20px;
+        box-shadow: 0 3px 15px rgba(0, 0, 0, 0.15);
+      }
+
+      .form .title {
+        font-size: 22px;
+        margin-bottom: 20px;
+      }
+
+      .input-field {
+        height: 48px;
+        margin-top: 20px;
+      }
+
+      .input-field input {
+        padding: 0 25px;
+        font-size: 16px; /* Prevent zoom on iOS */
+        height: 100%;
+      }
+
+      .input-field i {
+        font-size: 18px;
+      }
+
+      .input-field i.icon {
+        left: 0;
+        padding-left: 5px;
+      }
+
+      .input-field i.showHidePw {
+        right: 5px;
+        padding: 8px;
+      }
+
+      .button {
+        margin-top: 25px;
+      }
+
+      .button input {
+        padding: 12px 0;
+        font-size: 15px;
+        border-radius: 8px;
+        min-height: 44px; /* Touch-friendly */
+      }
+
+      .login-signup {
+        margin-top: 20px;
+        text-align: center;
+      }
+
+      .form .text {
+        font-size: 14px;
+        line-height: 1.4;
+      }
+
+      /* Error message responsive */
+      .error-message {
+        padding: 8px !important;
+        margin-bottom: 12px !important;
+        font-size: 13px !important;
+      }
+    }
+
+    @media (max-width: 360px) {
+      .container-login {
+        padding: 15px;
+      }
+
+      .form .title {
+        font-size: 20px;
+      }
+
+      .input-field {
+        margin-top: 18px;
+      }
+
+      .input-field input {
+        padding: 0 20px;
+        font-size: 16px;
+      }
+
+      .button input {
+        font-size: 14px;
+      }
+
+      .form .text {
+        font-size: 13px;
+      }
+    }
+
+    /* Touch-friendly adjustments */
+    @media (hover: none) and (pointer: coarse) {
+      .input-field input {
+        min-height: 44px;
+        font-size: 16px; /* Prevent zoom on iOS */
+      }
+
+      .button input {
+        min-height: 44px;
+      }
+
+      .input-field i.showHidePw {
+        min-width: 44px;
+        min-height: 44px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+    }
+
+    /* Landscape mode for mobile */
+    @media (max-width: 768px) and (orientation: landscape) {
+      .login-page {
+        padding: 20px 5px;
+      }
+
+      .container-login {
+        max-width: 500px;
+        margin: 0 auto;
+        padding: 20px;
+      }
+
+      .form .title {
+        font-size: 22px;
+        margin-bottom: 15px;
+      }
+
+      .input-field {
+        margin-top: 15px;
+      }
+
+      .button {
+        margin-top: 20px;
+      }
+
+      .login-signup {
+        margin-top: 15px;
+      }
+    }
+
+    /* High DPI/Retina displays */
+    @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
+      .container-login {
+        box-shadow: 0 5px 25px rgba(0, 0, 0, 0.15);
       }
     }
   </style>
 </head>
 <body class="login-page">
   <div class="container-login">
-    <div class="forms">
       <!-- Login Form -->
       <div class="form login">
         <span class="title">Login</span>
-        
+
+        {{#if error}}
+        <div class="error-message" style="background-color: #fee; color: #c33; padding: 10px; border-radius: 5px; margin-bottom: 15px; font-size: 14px; text-align: center; animation: shake 0.3s;">
+          {{error}}
+        </div>
+        {{/if}}
+
         <form action="/login" method="POST">
           <div class="input-field" style="animation-delay: 0.1s">
-            <input type="email" name="email" placeholder="Enter your email" required>
+            <input type="email" name="email" placeholder="Enter your email" value="{{email}}" required>
             <i class="fas fa-envelope icon"></i>
           </div>
           <div class="input-field" style="animation-delay: 0.2s">
@@ -262,60 +452,17 @@
           </div>
         </form>
         
-        <div class="login-signup" style="animation-delay: 0.5s">
-          <span class="text">Not a member?
-            <a href="#" class="text signup-link">Signup now</a>
-          </span>
+        <div class="login-signup" style="animation-delay: 0.5s; color: #666; font-size: 14px;">
+          <span class="text">For login credentials, please contact the administrator.</span>
         </div>
       </div>
-
-      <!-- Signup Form -->
-      <div class="form signup">
-        <span class="title">Registration</span>
-        
-        <form action="#">
-          <div class="input-field">
-            <input type="text" placeholder="Enter your name" required>
-            <i class="fas fa-user icon"></i>
-          </div>
-          <div class="input-field">
-            <input type="email" placeholder="Enter your email" required>
-            <i class="fas fa-envelope icon"></i>
-          </div>
-          <div class="input-field">
-            <input type="password" class="password" placeholder="Create a password" required>
-            <i class="fas fa-lock icon"></i>
-          </div>
-          <div class="input-field">
-            <input type="password" class="password" placeholder="Confirm password" required>
-            <i class="fas fa-lock icon"></i>
-            <i class="fas fa-eye-slash showHidePw"></i>
-          </div>
-          
-          
-          
-          <div class="input-field button">
-            <input type="submit" value="Signup">
-          </div>
-        </form>
-        
-        <div class="login-signup">
-          <span class="text">Already a member?
-            <a href="#" class="text login-link">Login now</a>
-          </span>
-        </div>
-      </div>
-    </div>
   </div>
 
   <script>
     document.addEventListener("DOMContentLoaded", () => {
-      const containerLogin = document.querySelector(".container-login");
       const pwShowHide = document.querySelectorAll(".showHidePw");
       const pwFields = document.querySelectorAll(".password");
-      const signUpLink = document.querySelector(".signup-link");
-      const loginLink = document.querySelector(".login-link");
-      
+
       // Show/hide password
       pwShowHide.forEach(eyeIcon => {
         eyeIcon.addEventListener("click", () => {
@@ -329,17 +476,6 @@
             }
           });
         });
-      });
-      
-      // Switch between forms
-      signUpLink?.addEventListener("click", (e) => {
-        e.preventDefault();
-        containerLogin.classList.add("active");
-      });
-      
-      loginLink?.addEventListener("click", (e) => {
-        e.preventDefault();
-        containerLogin.classList.remove("active");
       });
       
       // Animate input fields
